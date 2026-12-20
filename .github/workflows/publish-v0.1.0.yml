@@ -1,0 +1,70 @@
+name: Publish v0.1.0
+on:
+  push:
+    branches: [release-v0.1.0]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Annouimo/buaa-spoc-cli
+    steps:
+      - name: Download and verify tested packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download 50605909028 --dir packages
+          mkdir assets
+          for dir in packages/buaa-spoc-*; do
+            (cd "$dir" && sha256sum -c ./*.sha256)
+            cp "$dir"/* assets/
+          done
+          test "$(find assets -maxdepth 1 -type f | wc -l)" -eq 6
+          cd assets
+          echo '28acfe3d4a1a07907f5b1c9c160ff31d49eb2ee0758cd189e5f31f758236459d  buaa-spoc-linux-x86_64.tar.gz' | sha256sum -c
+          echo '2ef32081d674a59bd0b75c3ebc8aedc74d9a128d6aaf3d74b26c24605c3af2f9  buaa-spoc-macos-arm64.tar.gz' | sha256sum -c
+          echo '2ed158f6439ac5bc7f8f5fa94cc8f7809dc44b685c69587f3d7f110af4427839  buaa-spoc-windows-x86_64.zip' | sha256sum -c
+      - name: Publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          北航 SPOC 课堂资料工具的首个正式版本，面向拥有本机执行能力的个人 AI Agent。
+
+          ## 功能
+
+          - 本机浏览器登录，支持终端回退、会话恢复与退出。
+          - 查询个人课程、课次，按日期、课程名称或教师发现当前账号可见的课堂。
+          - 按需导出学校提供的逐字稿、摘要、PPT 时间轴及图片。
+
+          ## 使用
+
+          将本仓库链接或适合自己电脑的压缩包交给个人 Agent，让它安装并使用工具。需要认证时，请在本机页面亲自输入账号密码。不要向 Agent 发送密码或 Cookie。
+
+          - macOS Apple Silicon：`buaa-spoc-macos-arm64.tar.gz`
+          - Windows x86_64：`buaa-spoc-windows-x86_64.zip`
+          - Linux x86_64：`buaa-spoc-linux-x86_64.tar.gz`
+
+          每个压缩包均含可执行文件、README、SKILL 和 LICENSE，并提供 SHA-256 校验文件。
+
+          ## 验证与限制
+
+          三个平台的自动化测试、构建与打包均通过。Linux 已验证真实账号导出；macOS 和 Windows 尚未进行真实账号全流程验收。课程发现不保证完整覆盖全校或整学期。学校提供的材料可能缺失，逐字稿及摘要质量取决于上游。图片下载失败时，请同时检查实际图片文件和 manifest 中的错误字段，整体下载失败时计数可能为 0。
+
+          本版本不涉及二次转写、板书提取、AI 加工或资源共享。请遵守课堂资源访问与共享权限。
+
+          感谢 [UBAA](https://github.com/BUAASubnet/UBAA) 项目提供的校园系统核心能力，以及 [REC](https://github.com/litchiham/REC) 带来的产品构想与研究参考。
+
+          构建产物来自 [三平台成功构建](https://github.com/Annouimo/buaa-spoc-cli/actions/runs/50605909028)，该版本与发布标签对应的程序和随包文件一致。
+          EOF
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to overwrite.'
+            exit 1
+          fi
+          gh release create v0.1.0 --target bfcb9c7524459b2ef3b5b725971a9bb126b60023 --title 'BUAA SPOC CLI v0.1.0' --notes-file notes.md --draft
+          gh release upload v0.1.0 assets/*
+          gh release edit v0.1.0 --draft=false --latest
+          gh release view v0.1.0 --json tagName,isDraft,isPrerelease,url,assets
