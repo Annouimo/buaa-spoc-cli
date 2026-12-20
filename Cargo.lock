@@ -301,6 +301,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ubaa-core",
+ "uuid",
 ]
 
 [[package]]

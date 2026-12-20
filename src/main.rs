@@ -1,12 +1,16 @@
-//! 北航 SPOC CLI：手动登录并复用会话，查询 SPOC 课堂目录并导出学校已有材料。
+//! 北航 SPOC CLI：登录并复用会话，查询 SPOC 课堂目录并导出学校已有材料。
 //!
-//! 认证与课堂读取复用 UBAA Core：密码只在终端隐藏输入并短暂留在内存，
-//! 会话由 Core 持久化到 `<config-dir>/session.json`。导出结果保留课程、节次、
-//! 教师资源标识与毫秒时间轴，不把临时签名地址写入文件。
+//! 认证与课堂读取复用 UBAA Core。默认 `login` 启动仅监听回环地址的临时 Web 登录页，
+//! `login --terminal` 在终端隐藏输入；两者共用同一认证逻辑与配置目录。会话由 Core
+//! 持久化到 `<config-dir>/session.json`。导出结果保留课程、节次、教师资源标识与
+//! 毫秒时间轴，不把临时签名地址写入文件。
+
+mod web_login;
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone as _};
 use clap::{Parser, Subcommand};
@@ -17,6 +21,8 @@ use ubaa_core::facade::{
     InteractiveRouteState, LoginReadiness, PlaybackKind, SecretValue, Transcript, UbaaClient,
     UbaaError,
 };
+
+const WEB_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Parser)]
 #[command(name = "buaa-spoc", version, about = "北航 SPOC 课堂资料命令行工具")]
@@ -31,14 +37,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// 在终端手动登录并保存会话（密码隐藏输入，不保存密码）
+    /// 登录并保存会话：默认打开本机浏览器登录页
     Login {
-        /// 学号或 SSO 用户名；省略时交互询问
+        /// 学号或 SSO 用户名（Web 页面预填；终端模式省略时询问）
         #[arg(long)]
         username: Option<String>,
+        /// 改用终端隐藏输入密码，不启动本机 Web 登录页
+        #[arg(long)]
+        terminal: bool,
     },
+    /// 清除所选配置目录的本地会话
+    Logout,
     /// 使用已保存的会话检查当前登录状态
-    Status,
+    Status {
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// 列出当前账号的 SPOC 课程及其课程标识
     Courses {
         /// 输出 JSON
@@ -93,8 +108,11 @@ async fn main() {
 
 async fn run(command: Command, config_dir: PathBuf) -> Result<i32, UbaaError> {
     match command {
-        Command::Login { username } => login(&config_dir, username).await,
-        Command::Status => status(&config_dir).await,
+        Command::Login { username, terminal } => {
+            login(&config_dir, username, terminal).await
+        }
+        Command::Logout => logout(&config_dir).await,
+        Command::Status { json } => status(&config_dir, json).await,
         Command::Courses { json } => courses(&config_dir, json).await,
         Command::Catalog { kcid, json } => catalog(&config_dir, &kcid, json).await,
         Command::Session {
@@ -111,21 +129,73 @@ async fn run(command: Command, config_dir: PathBuf) -> Result<i32, UbaaError> {
     }
 }
 
-async fn login(config_dir: &Path, username: Option<String>) -> Result<i32, UbaaError> {
-    let username = match username {
-        Some(username) if !username.trim().is_empty() => username.trim().to_owned(),
-        Some(_) => {
+async fn login(
+    config_dir: &Path,
+    username: Option<String>,
+    terminal: bool,
+) -> Result<i32, UbaaError> {
+    if terminal {
+        let username = match username {
+            Some(username) if !username.trim().is_empty() => username.trim().to_owned(),
+            Some(_) => {
+                eprintln!("错误：用户名不能为空");
+                return Ok(2);
+            }
+            None => prompt_username()?,
+        };
+        let password = prompt_password()?;
+        if password.is_empty() {
+            eprintln!("错误：密码不能为空");
+            return Ok(2);
+        }
+        let route = authenticate(config_dir, username, password).await?;
+        println!(
+            "登录成功：{} 路线就绪，会话已保存到 {}",
+            route_name(route),
+            config_dir.join("session.json").display()
+        );
+        return Ok(0);
+    }
+
+    let username_hint = match username {
+        Some(username) if username.trim().is_empty() => {
             eprintln!("错误：用户名不能为空");
             return Ok(2);
         }
-        None => prompt_username()?,
+        Some(username) => Some(username.trim().to_owned()),
+        None => None,
     };
-    let password = prompt_password()?;
-    if password.is_empty() {
-        eprintln!("错误：密码不能为空");
-        return Ok(2);
+    let auth_dir = config_dir.to_path_buf();
+    let auth = move |username: String, password: String| {
+        let dir = auth_dir.clone();
+        Box::pin(async move { authenticate(&dir, username, password).await.map(|_| ()) })
+            as web_login::AuthFuture
+    };
+    match web_login::run_web_login(username_hint, WEB_LOGIN_TIMEOUT, auth).await? {
+        web_login::WebLoginOutcome::Success => {
+            println!(
+                "登录成功：会话已保存到 {}",
+                config_dir.join("session.json").display()
+            );
+            Ok(0)
+        }
+        web_login::WebLoginOutcome::Cancelled => {
+            eprintln!("已取消登录，未保存新会话");
+            Ok(3)
+        }
+        web_login::WebLoginOutcome::TimedOut => {
+            eprintln!("登录超时，临时登录服务已关闭；请重新运行 login");
+            Ok(3)
+        }
     }
+}
 
+/// 两种登录方式共用的 Core 认证流程：准备、提交（自动验证码）、结束并保存会话。
+async fn authenticate(
+    config_dir: &Path,
+    username: String,
+    password: String,
+) -> Result<ConnectionMode, UbaaError> {
     let client = UbaaClient::open(config_dir)?;
     let login = client.interactive_login_cancellation().begin(&username)?;
     let prepared = match client.prepare_quiet_login_for(&login).await {
@@ -157,31 +227,104 @@ async fn login(config_dir: &Path, username: Option<String>) -> Result<i32, UbaaE
 
     let Some(route) = ready_route(&outcome) else {
         client.interactive_login_cancellation().cancel();
-        eprintln!("错误：登录未成功，未建立可用会话");
-        return Ok(3);
+        return Err(UbaaError::new(
+            ErrorCode::AuthenticationRequired,
+            ErrorKind::Authentication,
+            false,
+            "登录未成功，未建立可用会话",
+        ));
     };
-    let completed = client
+    let completed = match client
         .continue_interactive_login(&login, route, false)
-        .await?;
+        .await
+    {
+        Ok(completed) => completed,
+        Err(error) => {
+            client.interactive_login_cancellation().cancel();
+            return Err(error);
+        }
+    };
     if completed.readiness == LoginReadiness::NoneReady {
-        eprintln!("错误：登录会话未就绪");
-        return Ok(3);
+        return Err(UbaaError::new(
+            ErrorCode::AuthenticationRequired,
+            ErrorKind::Authentication,
+            false,
+            "登录会话未就绪",
+        ));
     }
+    Ok(route)
+}
+
+async fn logout(config_dir: &Path) -> Result<i32, UbaaError> {
+    let client = UbaaClient::open(config_dir)?;
+    if !client.has_saved_session() {
+        println!(
+            "配置目录 {} 没有已保存的本地会话；无需退出。",
+            config_dir.display()
+        );
+        println!("作用范围仅限该配置目录；其他配置目录和官方 UBAA 不受影响。");
+        return Ok(0);
+    }
+    client.logout().await?;
     println!(
-        "登录成功：{} 路线就绪，会话已保存到 {}",
-        route_name(route),
-        config_dir.join("session.json").display()
+        "已清除配置目录 {} 中的本地会话与业务缓存。",
+        config_dir.display()
     );
+    println!("作用范围仅限该配置目录；其他配置目录和官方 UBAA 不受影响。");
     Ok(0)
 }
 
-async fn status(config_dir: &Path) -> Result<i32, UbaaError> {
+async fn status(config_dir: &Path, as_json: bool) -> Result<i32, UbaaError> {
     let client = UbaaClient::open(config_dir)?;
     if !client.has_saved_session() {
-        println!("未找到已保存的登录会话；请先运行 login");
+        if as_json {
+            print_json(&json!({
+                "authenticated": false,
+                "saved_session": false,
+                "routes": [],
+            }))?;
+        } else {
+            println!("未找到已保存的登录会话；请先运行 login");
+        }
         return Ok(3);
     }
     let outcome = client.auth_status().await?;
+    let authenticated = outcome.readiness != LoginReadiness::NoneReady;
+    if as_json {
+        let routes: Vec<Value> = outcome
+            .routes
+            .iter()
+            .map(|route| {
+                let state = match route.state {
+                    ubaa_core::facade::RouteLoginState::Ready => "ready",
+                    ubaa_core::facade::RouteLoginState::Failed => "failed",
+                };
+                let error = route.error.as_ref().map(|error| {
+                    json!({
+                        "code": error.code,
+                        "message": error.message,
+                        "retryable": error.retryable,
+                    })
+                });
+                json!({
+                    "route": route_key(route.route),
+                    "state": state,
+                    "error": error,
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "authenticated": authenticated,
+            "saved_session": true,
+            "readiness": match outcome.readiness {
+                LoginReadiness::AllReady => "all_ready",
+                LoginReadiness::Partial => "partial",
+                LoginReadiness::NoneReady => "none_ready",
+            },
+            "routes": routes,
+        }))?;
+        return Ok(if authenticated { 0 } else { 3 });
+    }
     for route in &outcome.routes {
         println!(
             "{}: {}",
@@ -759,6 +902,13 @@ fn route_name(route: ConnectionMode) -> &'static str {
     match route {
         ConnectionMode::Direct => "直连(Direct)",
         ConnectionMode::WebVpn => "WebVPN",
+    }
+}
+
+fn route_key(route: ConnectionMode) -> &'static str {
+    match route {
+        ConnectionMode::Direct => "direct",
+        ConnectionMode::WebVpn => "webvpn",
     }
 }
 

@@ -1,3 +1,4 @@
 /target/
 /.toolchain/
 /.ubaa_local/
+/dist/

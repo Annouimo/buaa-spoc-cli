@@ -15,5 +15,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "=4.6.10", features = ["derive"] }
 rpassword = "7"
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 ubaa-core = { git = "https://github.com/BUAASubnet/UBAA", tag = "v2.3.0" }
+uuid = { version = "=1.29.3", features = ["v4"] }
