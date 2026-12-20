@@ -1,17 +1,20 @@
-//! 北航 SPOC CLI 最小入口：手动登录并持久化会话，供后续只读命令复用。
+//! 北航 SPOC CLI：手动登录并复用会话，查询 SPOC 课堂目录并导出学校已有材料。
 //!
-//! 登录复用 UBAA Core 的交互认证流程：`prepare_quiet_login_for` 准备路线，
-//! `submit_quiet_login` 提交凭据（Core 自动识别图片验证码），成功后
-//! `continue_interactive_login` 建立会话。密码只在内存中短暂存在，不落盘；
-//! 会话由 Core 持久化到 `<config-dir>/session.json`。
+//! 认证与课堂读取复用 UBAA Core：密码只在终端隐藏输入并短暂留在内存，
+//! 会话由 Core 持久化到 `<config-dir>/session.json`。导出结果保留课程、节次、
+//! 教师资源标识与毫秒时间轴，不把临时签名地址写入文件。
 
+use std::fs;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use chrono::{FixedOffset, TimeZone as _};
 use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
 use ubaa_core::facade::{
-    ConnectionMode, DualLoginInput, InteractiveLoginOutcome, InteractiveRouteState,
-    LoginReadiness, SecretValue, UbaaClient, UbaaError,
+    ClassroomCatalog, ClassroomPeriod, ClassroomSession, ClassroomStatus, ConnectionMode,
+    DualLoginInput, ErrorCode, ErrorKind, InteractiveLoginOutcome, InteractiveRouteState,
+    LoginReadiness, PlaybackKind, SecretValue, UbaaClient, UbaaError,
 };
 
 #[derive(Debug, Parser)]
@@ -35,6 +38,42 @@ enum Command {
     },
     /// 使用已保存的会话检查当前登录状态
     Status,
+    /// 列出当前账号的 SPOC 课程及其课程标识
+    Courses {
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按 SPOC 课程标识列出课堂节次
+    Catalog {
+        /// SPOC 课程标识（kcid / course_id）
+        kcid: String,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看某节课的播放源概况（不显示临时签名地址）
+    Session {
+        /// SPOC 课程标识
+        kcid: String,
+        /// 节次标识（sub_id）
+        sub_id: String,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 导出一节课的逐字稿、摘要、PPT 时间轴，可选下载 PPT 图片
+    Export {
+        /// SPOC 课程标识
+        kcid: String,
+        /// 节次标识（sub_id）
+        sub_id: String,
+        /// 输出目录（必须不存在或为空）
+        out: PathBuf,
+        /// 同时下载 PPT 图片到 <out>/slides/
+        #[arg(long)]
+        images: bool,
+    },
 }
 
 #[tokio::main]
@@ -55,10 +94,23 @@ async fn run(command: Command, config_dir: PathBuf) -> Result<i32, UbaaError> {
     match command {
         Command::Login { username } => login(&config_dir, username).await,
         Command::Status => status(&config_dir).await,
+        Command::Courses { json } => courses(&config_dir, json).await,
+        Command::Catalog { kcid, json } => catalog(&config_dir, &kcid, json).await,
+        Command::Session {
+            kcid,
+            sub_id,
+            json,
+        } => session(&config_dir, &kcid, &sub_id, json).await,
+        Command::Export {
+            kcid,
+            sub_id,
+            out,
+            images,
+        } => export(&config_dir, &kcid, &sub_id, &out, images).await,
     }
 }
 
-async fn login(config_dir: &PathBuf, username: Option<String>) -> Result<i32, UbaaError> {
+async fn login(config_dir: &Path, username: Option<String>) -> Result<i32, UbaaError> {
     let username = match username {
         Some(username) if !username.trim().is_empty() => username.trim().to_owned(),
         Some(_) => {
@@ -122,7 +174,7 @@ async fn login(config_dir: &PathBuf, username: Option<String>) -> Result<i32, Ub
     Ok(0)
 }
 
-async fn status(config_dir: &PathBuf) -> Result<i32, UbaaError> {
+async fn status(config_dir: &Path) -> Result<i32, UbaaError> {
     let client = UbaaClient::open(config_dir)?;
     if !client.has_saved_session() {
         println!("未找到已保存的登录会话；请先运行 login");
@@ -151,34 +203,494 @@ async fn status(config_dir: &PathBuf) -> Result<i32, UbaaError> {
     Ok(code)
 }
 
-fn default_config_dir() -> PathBuf {
-    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(base).join("buaa-spoc");
+async fn courses(config_dir: &Path, as_json: bool) -> Result<i32, UbaaError> {
+    let client = UbaaClient::open(config_dir)?;
+    let courses = client
+        .spoc_courses()
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    if as_json {
+        let rows: Vec<Value> = courses
+            .iter()
+            .map(|course| {
+                json!({
+                    "course_id": course.course_id,
+                    "name": course.name,
+                    "teacher": course.teacher,
+                    "course_code": course.course_code,
+                })
+            })
+            .collect();
+        print_json(&json!({ "courses": rows }))?;
+        return Ok(0);
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(home).join(".config").join("buaa-spoc");
+    if courses.is_empty() {
+        println!("当前账号没有 SPOC 课程");
+        return Ok(0);
     }
-    PathBuf::from(".buaa-spoc")
+    for course in &courses {
+        println!(
+            "{}\t{}\t{}\t{}",
+            course.course_id,
+            course.name,
+            course.teacher.as_deref().unwrap_or("-"),
+            course.course_code.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(0)
 }
 
-fn prompt_username() -> Result<String, UbaaError> {
-    eprint!("用户名：");
-    io::stderr().flush().map_err(io_error)?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line).map_err(io_error)?;
-    let username = line.trim().to_owned();
-    if username.is_empty() {
-        return Err(invalid_input("用户名不能为空"));
+async fn catalog(config_dir: &Path, kcid: &str, as_json: bool) -> Result<i32, UbaaError> {
+    let client = UbaaClient::open(config_dir)?;
+    let catalog = client
+        .spoc_classroom_catalog(kcid)
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    if as_json {
+        print_json(&catalog_json(kcid, &catalog))?;
+        return Ok(0);
     }
-    Ok(username)
+    println!(
+        "课程：{}（kcid={}，msa_course_id={}） 教师：{} 学期：{}",
+        catalog.title,
+        kcid,
+        catalog.course_id,
+        if catalog.teachers.is_empty() {
+            "-".to_owned()
+        } else {
+            catalog.teachers.join("、")
+        },
+        catalog.term_name
+    );
+    for period in &catalog.sessions {
+        println!(
+            "{}\t{}\t周{}\t{}\t{}\t{}\t{}",
+            period.sub_id,
+            status_name(&period.status),
+            period.week.map_or_else(|| "-".to_owned(), |week| week.to_string()),
+            format_time(period.start_secs),
+            period.title,
+            period.room,
+            period.lecturer
+        );
+    }
+    Ok(0)
 }
 
-fn prompt_password() -> Result<String, UbaaError> {
-    eprint!("密码（输入时不回显）：");
-    io::stderr().flush().map_err(io_error)?;
-    let password = rpassword::read_password().map_err(io_error)?;
-    eprintln!();
-    Ok(password)
+async fn session(
+    config_dir: &Path,
+    kcid: &str,
+    sub_id: &str,
+    as_json: bool,
+) -> Result<i32, UbaaError> {
+    let client = UbaaClient::open(config_dir)?;
+    let catalog = client
+        .spoc_classroom_catalog(kcid)
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    let msa_course_id = catalog.course_id;
+    let session = client
+        .spoc_classroom_session(&msa_course_id, sub_id)
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    if as_json {
+        print_json(&session_json(kcid, &msa_course_id, sub_id, &session))?;
+        return Ok(0);
+    }
+    println!(
+        "{}（{}） {} ~ {}",
+        session.title,
+        status_name(&session.status),
+        format_time(session.start_secs),
+        format_time(session.end_secs)
+    );
+    if session.sources.is_empty() {
+        println!("无播放源");
+    }
+    for source in &session.sources {
+        println!(
+            "{}\t时长={}\t偏移={}\t资源标识={}",
+            playback_name(source.kind),
+            source
+                .duration_secs
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            source
+                .time_offset_secs
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            source.resource_guid.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(0)
+}
+
+async fn export(
+    config_dir: &Path,
+    kcid: &str,
+    sub_id: &str,
+    out: &Path,
+    images: bool,
+) -> Result<i32, UbaaError> {
+    prepare_output_dir(out)?;
+    let client = UbaaClient::open(config_dir)?;
+
+    let catalog = client
+        .spoc_classroom_catalog(kcid)
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    let period_index = catalog
+        .sessions
+        .iter()
+        .position(|period| period.sub_id == sub_id)
+        .ok_or_else(|| invalid_input("课程目录中找不到该节次标识"))?;
+    let period = &catalog.sessions[period_index];
+    let msa_course_id = catalog.course_id.clone();
+
+    let session = client
+        .spoc_classroom_session(&msa_course_id, sub_id)
+        .await
+        .map(|result| result.data)
+        .map_err(|error| error.error)?;
+    let guid = session
+        .sources
+        .iter()
+        .find(|source| source.kind == PlaybackKind::Teacher)
+        .and_then(|source| source.resource_guid.clone());
+
+    let mut materials = serde_json::Map::new();
+    if let Some(guid) = guid.as_deref() {
+        // 逐字稿
+        let transcript_status = match client.spoc_classroom_transcript(sub_id, guid).await {
+            Ok(result) => {
+                let transcript = result.data;
+                let count = transcript.segments.len();
+                let file = if count > 0 {
+                    let value = json!({
+                        "kcid": kcid,
+                        "sub_id": sub_id,
+                        "resource_guid": guid,
+                        "segments": transcript.segments.iter().map(|segment| json!({
+                            "begin_ms": segment.begin_ms,
+                            "end_ms": segment.end_ms,
+                            "text": segment.text,
+                        })).collect::<Vec<_>>(),
+                    });
+                    write_json_file(out, "transcript.json", &value)?;
+                    Some("transcript.json")
+                } else {
+                    None
+                };
+                json!({
+                    "status": if count > 0 { "present" } else { "empty" },
+                    "count": count,
+                    "file": file,
+                })
+            }
+            Err(error) => json!({
+                "status": "failed",
+                "error": error_json(&error.error),
+            }),
+        };
+        materials.insert("transcript".into(), transcript_status);
+
+        // 摘要
+        let summary_status = match client.spoc_classroom_summary(sub_id, guid).await {
+            Ok(result) => {
+                let summary = result.data;
+                let empty = summary.summary.is_none()
+                    && summary.keywords.is_empty()
+                    && summary.qa.is_empty()
+                    && summary.chapters.is_empty();
+                let file = if empty {
+                    None
+                } else {
+                    let value = json!({
+                        "kcid": kcid,
+                        "sub_id": sub_id,
+                        "resource_guid": guid,
+                        "summary": summary.summary,
+                        "keywords": summary.keywords,
+                        "qa": summary.qa.iter().map(|qa| json!({
+                            "question": qa.question,
+                            "answer": qa.answer,
+                            "start_ms": qa.start_ms,
+                        })).collect::<Vec<_>>(),
+                        "chapters": summary.chapters.iter().map(|chapter| json!({
+                            "start_ms": chapter.start_ms,
+                            "end_ms": chapter.end_ms,
+                            "headline": chapter.headline,
+                            "summary": chapter.summary,
+                        })).collect::<Vec<_>>(),
+                    });
+                    write_json_file(out, "summary.json", &value)?;
+                    Some("summary.json")
+                };
+                json!({
+                    "status": if empty { "empty" } else { "present" },
+                    "file": file,
+                })
+            }
+            Err(error) => json!({
+                "status": "failed",
+                "error": error_json(&error.error),
+            }),
+        };
+        materials.insert("summary".into(), summary_status);
+
+        // PPT 时间轴与图片
+        let slides_status = match client.spoc_classroom_slides(&msa_course_id, sub_id, guid).await {
+            Ok(result) => {
+                let timeline = result.data;
+                let count = timeline.slides.len();
+                if count == 0 {
+                    json!({ "status": "empty", "count": 0 })
+                } else {
+                    let (plan, download_error) = if images {
+                        let slides_dir = out.join("slides");
+                        fs::create_dir_all(&slides_dir).map_err(|error| {
+                            internal_error(&format!("无法创建 PPT 目录：{error}"))
+                        })?;
+                        let urls: Vec<String> = timeline
+                            .slides
+                            .iter()
+                            .map(|slide| slide.image_url.clone())
+                            .collect();
+                        match UbaaClient::prepare_classroom_slide_export(&urls, &slides_dir).await {
+                            Ok(plan) => (Some(plan), None),
+                            Err(error) => (None, Some(error_json(&error))),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let mut rows = Vec::with_capacity(count);
+                    for (index, slide) in timeline.slides.iter().enumerate() {
+                        let item = plan.as_ref().and_then(|plan| {
+                            plan.items
+                                .iter()
+                                .find(|item| usize::try_from(item.index).ok() == Some(index))
+                        });
+                        let local_image = item
+                            .and_then(|item| item.local_path.as_deref())
+                            .and_then(|path| {
+                                Path::new(path)
+                                    .strip_prefix(out)
+                                    .ok()
+                                    .map(|relative| relative.to_string_lossy().into_owned())
+                            });
+                        rows.push(json!({
+                            "index": index,
+                            "offset_ms": slide.offset_ms,
+                            "image": local_image,
+                            "download": if !images {
+                                "not_requested"
+                            } else if local_image.is_some() {
+                                "ok"
+                            } else {
+                                "failed"
+                            },
+                            "width": item.map(|item| item.width),
+                            "height": item.map(|item| item.height),
+                            "byte_len": item.map(|item| item.byte_len),
+                            "is_iclass_signin": item.map(|item| item.is_iclass_signin),
+                            "has_other_qr": item.map(|item| item.has_other_qr),
+                            "is_dark_blank": item.map(|item| item.is_dark_blank),
+                            "duplicate_of_next": item.map(|item| item.duplicate_of_next),
+                        }));
+                    }
+                    let value = json!({
+                        "kcid": kcid,
+                        "sub_id": sub_id,
+                        "resource_guid": guid,
+                        "slides": rows,
+                    });
+                    write_json_file(out, "slides.json", &value)?;
+                    let failed = plan.as_ref().map_or(0, |plan| plan.failed_count);
+                    json!({
+                        "status": "present",
+                        "count": count,
+                        "file": "slides.json",
+                        "downloaded": plan.as_ref().map(|plan| {
+                            plan.items.iter().filter(|item| item.local_path.is_some()).count()
+                        }),
+                        "download_failed": if images { Some(failed) } else { None },
+                        "download_error": download_error,
+                    })
+                }
+            }
+            Err(error) => json!({
+                "status": "failed",
+                "error": error_json(&error.error),
+            }),
+        };
+        materials.insert("slides".into(), slides_status);
+    } else {
+        for material in ["transcript", "summary", "slides"] {
+            materials.insert(
+                material.into(),
+                json!({
+                    "status": "skipped",
+                    "reason": "no_teacher_resource_guid",
+                }),
+            );
+        }
+    }
+
+    let manifest = json!({
+        "schema_version": 1,
+        "exported_at": format_time(now_secs()),
+        "kcid": kcid,
+        "msa_course_id": msa_course_id,
+        "sub_id": sub_id,
+        "period": period_json(period),
+        "session": session_json(kcid, &msa_course_id, sub_id, &session),
+        "resource_guid": guid,
+        "materials": materials,
+    });
+    write_json_file(out, "manifest.json", &manifest)?;
+    println!("已导出到 {}", out.display());
+    for (name, status) in manifest["materials"].as_object().expect("materials 对象") {
+        println!(
+            "{name}: {}",
+            status["status"].as_str().unwrap_or("unknown")
+        );
+    }
+    Ok(0)
+}
+
+fn prepare_output_dir(out: &Path) -> Result<(), UbaaError> {
+    match fs::symlink_metadata(out) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(invalid_input("输出目录不能是符号链接"))
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            let mut entries = fs::read_dir(out).map_err(|error| {
+                internal_error(&format!("无法读取输出目录：{error}"))
+            })?;
+            if entries.next().is_some() {
+                Err(invalid_input("输出目录必须不存在或为空"))
+            } else {
+                Ok(())
+            }
+        }
+        Ok(_) => Err(invalid_input("输出路径不是目录")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(out)
+                .map_err(|error| internal_error(&format!("无法创建输出目录：{error}")))
+        }
+        Err(error) => Err(internal_error(&format!("无法检查输出目录：{error}"))),
+    }
+}
+
+fn write_json_file(dir: &Path, name: &str, value: &Value) -> Result<(), UbaaError> {
+    let body = serde_json::to_vec_pretty(value)
+        .map_err(|error| internal_error(&format!("序列化失败：{error}")))?;
+    fs::write(dir.join(name), body)
+        .map_err(|error| internal_error(&format!("写入 {name} 失败：{error}")))
+}
+
+fn print_json(value: &Value) -> Result<(), UbaaError> {
+    let body = serde_json::to_string_pretty(value)
+        .map_err(|error| internal_error(&format!("序列化失败：{error}")))?;
+    println!("{body}");
+    Ok(())
+}
+
+fn catalog_json(kcid: &str, catalog: &ClassroomCatalog) -> Value {
+    json!({
+        "kcid": kcid,
+        "msa_course_id": catalog.course_id,
+        "title": catalog.title,
+        "teachers": catalog.teachers,
+        "term_name": catalog.term_name,
+        "sessions": catalog.sessions.iter().map(period_json).collect::<Vec<_>>(),
+    })
+}
+
+fn period_json(period: &ClassroomPeriod) -> Value {
+    json!({
+        "sub_id": period.sub_id,
+        "title": period.title,
+        "week": period.week,
+        "start_secs": period.start_secs,
+        "end_secs": period.end_secs,
+        "start_time": format_time(period.start_secs),
+        "end_time": format_time(period.end_secs),
+        "room": period.room,
+        "lecturer": period.lecturer,
+        "status": status_json(&period.status),
+        "tencent_meeting": period.tencent_meeting,
+    })
+}
+
+fn session_json(kcid: &str, msa_course_id: &str, sub_id: &str, session: &ClassroomSession) -> Value {
+    json!({
+        "kcid": kcid,
+        "msa_course_id": msa_course_id,
+        "sub_id": sub_id,
+        "title": session.title,
+        "start_secs": session.start_secs,
+        "end_secs": session.end_secs,
+        "start_time": format_time(session.start_secs),
+        "end_time": format_time(session.end_secs),
+        "status": status_json(&session.status),
+        "sources": session.sources.iter().map(|source| json!({
+            "kind": playback_name(source.kind),
+            "duration_secs": source.duration_secs,
+            "time_offset_secs": source.time_offset_secs,
+            "resource_guid": source.resource_guid,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn status_json(status: &ClassroomStatus) -> Value {
+    match status {
+        ClassroomStatus::Live => json!("live"),
+        ClassroomStatus::Replay => json!("replay"),
+        ClassroomStatus::NoReplay => json!("no_replay"),
+        ClassroomStatus::Upcoming => json!("upcoming"),
+        ClassroomStatus::Other {
+            sub_status,
+            playback_status,
+        } => json!({
+            "other": {
+                "sub_status": sub_status,
+                "playback_status": playback_status,
+            }
+        }),
+    }
+}
+
+fn status_name(status: &ClassroomStatus) -> String {
+    match status {
+        ClassroomStatus::Live => "直播".into(),
+        ClassroomStatus::Replay => "回放".into(),
+        ClassroomStatus::NoReplay => "无回放".into(),
+        ClassroomStatus::Upcoming => "未开始".into(),
+        ClassroomStatus::Other {
+            sub_status,
+            playback_status,
+        } => format!("其他({sub_status}/{playback_status})"),
+    }
+}
+
+fn playback_name(kind: PlaybackKind) -> &'static str {
+    match kind {
+        PlaybackKind::Teacher => "teacher",
+        PlaybackKind::Slides => "slides",
+        PlaybackKind::Student => "student",
+    }
+}
+
+fn error_json(error: &UbaaError) -> Value {
+    json!({
+        "code": format!("{:?}", error.code),
+        "retryable": error.retryable,
+        "message": error.message,
+    })
 }
 
 fn ready_route(outcome: &InteractiveLoginOutcome) -> Option<ConnectionMode> {
@@ -222,20 +734,58 @@ fn route_name(route: ConnectionMode) -> &'static str {
     }
 }
 
+fn default_config_dir() -> PathBuf {
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(base).join("buaa-spoc");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(home).join(".config").join("buaa-spoc");
+    }
+    PathBuf::from(".buaa-spoc")
+}
+
+fn prompt_username() -> Result<String, UbaaError> {
+    eprint!("用户名：");
+    io::stderr().flush().map_err(io_error)?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(io_error)?;
+    let username = line.trim().to_owned();
+    if username.is_empty() {
+        return Err(invalid_input("用户名不能为空"));
+    }
+    Ok(username)
+}
+
+fn prompt_password() -> Result<String, UbaaError> {
+    eprint!("密码（输入时不回显）：");
+    io::stderr().flush().map_err(io_error)?;
+    let password = rpassword::read_password().map_err(io_error)?;
+    eprintln!();
+    Ok(password)
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn format_time(secs: i64) -> String {
+    let offset = FixedOffset::east_opt(8 * 3600).expect("固定东八区");
+    offset
+        .timestamp_opt(secs, 0)
+        .single()
+        .map_or_else(|| secs.to_string(), |time| time.to_rfc3339())
+}
+
 fn invalid_input(message: &str) -> UbaaError {
-    UbaaError::new(
-        ubaa_core::facade::ErrorCode::InvalidInput,
-        ubaa_core::facade::ErrorKind::Input,
-        false,
-        message,
-    )
+    UbaaError::new(ErrorCode::InvalidInput, ErrorKind::Input, false, message)
+}
+
+fn internal_error(message: &str) -> UbaaError {
+    UbaaError::new(ErrorCode::InternalError, ErrorKind::Internal, false, message)
 }
 
 fn io_error(error: io::Error) -> UbaaError {
-    UbaaError::new(
-        ubaa_core::facade::ErrorCode::InternalError,
-        ubaa_core::facade::ErrorKind::Internal,
-        false,
-        format!("读取终端输入失败：{error}"),
-    )
+    internal_error(&format!("读取终端输入失败：{error}"))
 }
