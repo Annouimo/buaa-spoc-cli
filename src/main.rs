@@ -12,14 +12,14 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{FixedOffset, TimeZone as _};
+use chrono::{FixedOffset, NaiveDate, TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use ubaa_core::facade::{
-    ClassSummary, ClassroomCatalog, ClassroomPeriod, ClassroomSession, ClassroomStatus,
-    ConnectionMode, DualLoginInput, ErrorCode, ErrorKind, InteractiveLoginOutcome,
-    InteractiveRouteState, LoginReadiness, PlaybackKind, SecretValue, Transcript, UbaaClient,
-    UbaaError,
+    ClassSummary, ClassroomCatalog, ClassroomDayCourse, ClassroomDayCoursePage, ClassroomPeriod,
+    ClassroomSession, ClassroomStatus, ConnectionMode, DualLoginInput, ErrorCode, ErrorKind,
+    InteractiveLoginOutcome, InteractiveRouteState, LoginReadiness, PlaybackKind, SecretValue,
+    Transcript, UbaaClient, UbaaError,
 };
 
 const WEB_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -60,32 +60,65 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 按 SPOC 课程标识列出课堂节次
+    /// 按日期发现当前账号可见的课堂课次（可按课程名或教师筛选）
+    Discover {
+        /// 日期 YYYY-MM-DD；省略时使用东八区今天
+        #[arg(long)]
+        date: Option<String>,
+        /// 按课程名关键词筛选
+        #[arg(long, alias = "title")]
+        course: Option<String>,
+        /// 按教师姓名筛选
+        #[arg(long)]
+        teacher: Option<String>,
+        /// 页码（从 1 开始）
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// 每页条数（1-100）
+        #[arg(long, default_value_t = 20)]
+        per_page: u32,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按 SPOC 课程标识或 MSA 数字课程标识列出课堂节次
     Catalog {
         /// SPOC 课程标识（kcid / course_id）
-        kcid: String,
+        #[arg(required_unless_present = "msa_course_id", conflicts_with = "msa_course_id")]
+        kcid: Option<String>,
+        /// MSA 数字课程标识（来自 discover）
+        #[arg(long, value_name = "MSA_COURSE_ID")]
+        msa_course_id: Option<String>,
         /// 输出 JSON
         #[arg(long)]
         json: bool,
     },
     /// 查看某节课的播放源概况（不显示临时签名地址）
+    #[command(override_usage = "buaa-spoc session <KCID> <SUB_ID>\n       buaa-spoc session --msa-course-id <MSA_COURSE_ID> <SUB_ID>")]
     Session {
-        /// SPOC 课程标识
-        kcid: String,
+        /// SPOC 课程标识（kcid / course_id）
+        kcid: Option<String>,
         /// 节次标识（sub_id）
-        sub_id: String,
+        sub_id: Option<String>,
+        /// MSA 数字课程标识（来自 discover）
+        #[arg(long, value_name = "MSA_COURSE_ID")]
+        msa_course_id: Option<String>,
         /// 输出 JSON
         #[arg(long)]
         json: bool,
     },
     /// 导出一节课的逐字稿、摘要、PPT 时间轴，可选下载 PPT 图片
+    #[command(override_usage = "buaa-spoc export <KCID> <SUB_ID> <OUT> [--images]\n       buaa-spoc export --msa-course-id <MSA_COURSE_ID> <SUB_ID> <OUT> [--images]")]
     Export {
-        /// SPOC 课程标识
-        kcid: String,
+        /// SPOC 课程标识（kcid / course_id）
+        kcid: Option<String>,
         /// 节次标识（sub_id）
-        sub_id: String,
+        sub_id: Option<String>,
         /// 输出目录（必须不存在或为空）
-        out: PathBuf,
+        out: Option<PathBuf>,
+        /// MSA 数字课程标识（来自 discover）
+        #[arg(long, value_name = "MSA_COURSE_ID")]
+        msa_course_id: Option<String>,
         /// 同时下载 PPT 图片到 <out>/slides/
         #[arg(long)]
         images: bool,
@@ -114,18 +147,144 @@ async fn run(command: Command, config_dir: PathBuf) -> Result<i32, UbaaError> {
         Command::Logout => logout(&config_dir).await,
         Command::Status { json } => status(&config_dir, json).await,
         Command::Courses { json } => courses(&config_dir, json).await,
-        Command::Catalog { kcid, json } => catalog(&config_dir, &kcid, json).await,
+        Command::Discover {
+            date,
+            course,
+            teacher,
+            page,
+            per_page,
+            json,
+        } => discover(&config_dir, date, course, teacher, page, per_page, json).await,
+        Command::Catalog {
+            kcid,
+            msa_course_id,
+            json,
+        } => {
+            let target = resolve_catalog_target(kcid, msa_course_id)?;
+            catalog(&config_dir, &target, json).await
+        }
         Command::Session {
             kcid,
             sub_id,
+            msa_course_id,
             json,
-        } => session(&config_dir, &kcid, &sub_id, json).await,
+        } => {
+            let (target, sub_id) = resolve_session_target(msa_course_id, kcid, sub_id)?;
+            session(&config_dir, &target, &sub_id, json).await
+        }
         Command::Export {
             kcid,
             sub_id,
             out,
+            msa_course_id,
             images,
-        } => export(&config_dir, &kcid, &sub_id, &out, images).await,
+        } => {
+            let (target, sub_id, out) = resolve_export_target(msa_course_id, kcid, sub_id, out)?;
+            export(&config_dir, &target, &sub_id, &out, images).await
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CourseId {
+    Kcid(String),
+    Msa(String),
+}
+
+impl CourseId {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Kcid(_) => "kcid",
+            Self::Msa(_) => "msa_course_id",
+        }
+    }
+    fn value(&self) -> &str {
+        match self {
+            Self::Kcid(value) | Self::Msa(value) => value,
+        }
+    }
+    fn kcid(&self) -> Option<&str> {
+        match self {
+            Self::Kcid(value) => Some(value),
+            Self::Msa(_) => None,
+        }
+    }
+    fn identity_json(&self) -> Value {
+        json!({"kind": self.kind(), "value": self.value()})
+    }
+}
+
+fn trimmed_required(value: String, label: &str) -> Result<String, UbaaError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(invalid_input(&format!("{label}不能为空")))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn resolve_catalog_target(
+    kcid: Option<String>,
+    msa_course_id: Option<String>,
+) -> Result<CourseId, UbaaError> {
+    match (kcid, msa_course_id) {
+        (Some(kcid), None) => Ok(CourseId::Kcid(trimmed_required(kcid, "kcid")?)),
+        (None, Some(msa)) => Ok(CourseId::Msa(trimmed_required(msa, "MSA 课程标识")?)),
+        (Some(_), Some(_)) => Err(invalid_input("不能同时提供 kcid 和 --msa-course-id")),
+        (None, None) => Err(invalid_input("需要提供 kcid 或 --msa-course-id")),
+    }
+}
+
+fn resolve_session_target(
+    msa_course_id: Option<String>,
+    kcid: Option<String>,
+    sub_id: Option<String>,
+) -> Result<(CourseId, String), UbaaError> {
+    match (msa_course_id, kcid, sub_id) {
+        (Some(msa), Some(sub), None) => Ok((
+            CourseId::Msa(trimmed_required(msa, "MSA 课程标识")?),
+            trimmed_required(sub, "sub_id")?,
+        )),
+        (Some(_), Some(_), Some(_)) => {
+            Err(invalid_input("使用 --msa-course-id 时只提供 <sub_id>"))
+        }
+        (Some(_), None, _) => Err(invalid_input("使用 --msa-course-id 时还需提供 <sub_id>")),
+        (None, Some(kcid), Some(sub)) => Ok((
+            CourseId::Kcid(trimmed_required(kcid, "kcid")?),
+            trimmed_required(sub, "sub_id")?,
+        )),
+        (None, Some(_), None) => Err(invalid_input("缺少节次标识 sub_id")),
+        (None, None, _) => Err(invalid_input("缺少课程标识：kcid 或 --msa-course-id")),
+    }
+}
+
+fn resolve_export_target(
+    msa_course_id: Option<String>,
+    kcid: Option<String>,
+    sub_id: Option<String>,
+    out: Option<PathBuf>,
+) -> Result<(CourseId, String, PathBuf), UbaaError> {
+    match (msa_course_id, kcid, sub_id, out) {
+        (Some(msa), Some(sub), Some(out), None) => Ok((
+            CourseId::Msa(trimmed_required(msa, "MSA 课程标识")?),
+            trimmed_required(sub, "sub_id")?,
+            PathBuf::from(out),
+        )),
+        (Some(_), Some(_), Some(_), Some(_)) => {
+            Err(invalid_input("使用 --msa-course-id 时只提供 <sub_id> <out>"))
+        }
+        (Some(_), Some(_), None, None) => Err(invalid_input("缺少输出目录 out")),
+        (Some(_), None, _, _) | (Some(_), Some(_), None, Some(_)) => {
+            Err(invalid_input("使用 --msa-course-id 时还需提供 <sub_id> <out>"))
+        }
+        (None, Some(kcid), Some(sub), Some(out)) => Ok((
+            CourseId::Kcid(trimmed_required(kcid, "kcid")?),
+            trimmed_required(sub, "sub_id")?,
+            out,
+        )),
+        (None, Some(_), Some(_), None) => Err(invalid_input("缺少输出目录 out")),
+        (None, Some(_), None, _) => Err(invalid_input("缺少节次标识 sub_id 和输出目录 out")),
+        (None, None, _, _) => Err(invalid_input("缺少课程标识：kcid 或 --msa-course-id")),
     }
 }
 
@@ -385,21 +544,126 @@ async fn courses(config_dir: &Path, as_json: bool) -> Result<i32, UbaaError> {
     Ok(0)
 }
 
-async fn catalog(config_dir: &Path, kcid: &str, as_json: bool) -> Result<i32, UbaaError> {
+async fn discover(
+    config_dir: &Path,
+    date: Option<String>,
+    course: Option<String>,
+    teacher: Option<String>,
+    page: u32,
+    per_page: u32,
+    as_json: bool,
+) -> Result<i32, UbaaError> {
+    let date = resolve_date(date)?;
+    let course = normalize_filter(course, "--course")?;
+    let teacher = normalize_filter(teacher, "--teacher")?;
+    if page == 0 || !(1..=100).contains(&per_page) {
+        return Err(invalid_input("页码必须从 1 开始，per-page 应在 1 到 100 之间"));
+    }
     let client = UbaaClient::open(config_dir)?;
-    let catalog = client
-        .spoc_classroom_catalog(kcid)
+    let result = client
+        .spoc_classroom_day_courses(
+            &date,
+            page,
+            per_page,
+            course.as_deref(),
+            teacher.as_deref(),
+        )
         .await
         .map(|result| result.data)
         .map_err(|error| error.error)?;
     if as_json {
-        print_json(&catalog_json(kcid, &catalog))?;
+        print_json(&day_courses_json(&result, course.as_deref(), teacher.as_deref()))?;
         return Ok(0);
     }
     println!(
-        "课程：{}（kcid={}，msa_course_id={}） 教师：{} 学期：{}",
+        "日期：{} 第 {} 页（每页 {}，共 {} 条）",
+        result.date, result.page, result.per_page, result.total
+    );
+    if result.courses.is_empty() {
+        println!("该日期没有匹配的课堂课次；可更换日期、筛选条件或页码重试。");
+        return Ok(0);
+    }
+    for course in &result.courses {
+        println!(
+            "{}\t{}\t状态={}\t{}\t{}\t{}\t{}\t{}",
+            course.course_id,
+            course.sub_id,
+            course.sub_status,
+            format_time(course.start_secs),
+            course.title,
+            course.sub_title,
+            course.lecturer,
+            course.room
+        );
+    }
+    println!("可继续运行：buaa-spoc catalog --msa-course-id <msa_course_id>");
+    Ok(0)
+}
+
+fn resolve_date(date: Option<String>) -> Result<String, UbaaError> {
+    let value = match date {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_input("日期不能为空"));
+            }
+            trimmed.to_owned()
+        }
+        None => {
+            let offset = FixedOffset::east_opt(8 * 3600).expect("固定东八区");
+            Utc::now()
+                .with_timezone(&offset)
+                .format("%Y-%m-%d")
+                .to_string()
+        }
+    };
+    NaiveDate::parse_from_str(&value, "%Y-%m-%d")
+        .map_err(|_| invalid_input("日期格式应为 YYYY-MM-DD"))?;
+    Ok(value)
+}
+
+fn normalize_filter(value: Option<String>, label: &str) -> Result<Option<String>, UbaaError> {
+    match value {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err(invalid_input(&format!("{label}不能为空")))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+async fn load_catalog(
+    client: &UbaaClient,
+    course: &CourseId,
+) -> Result<ClassroomCatalog, UbaaError> {
+    match course {
+        CourseId::Kcid(kcid) => client.spoc_classroom_catalog(kcid).await,
+        CourseId::Msa(msa) => client.spoc_classroom_catalog_by_msa(msa).await,
+    }
+    .map(|result| result.data)
+    .map_err(|error| error.error)
+}
+
+async fn catalog(
+    config_dir: &Path,
+    course: &CourseId,
+    as_json: bool,
+) -> Result<i32, UbaaError> {
+    let client = UbaaClient::open(config_dir)?;
+    let catalog = load_catalog(&client, course).await?;
+    if as_json {
+        print_json(&catalog_json(course, &catalog))?;
+        return Ok(0);
+    }
+    println!(
+        "课程：{}（{}={}，msa_course_id={}） 教师：{} 学期：{}",
         catalog.title,
-        kcid,
+        course.kind(),
+        course.value(),
         catalog.course_id,
         if catalog.teachers.is_empty() {
             "-".to_owned()
@@ -425,16 +689,12 @@ async fn catalog(config_dir: &Path, kcid: &str, as_json: bool) -> Result<i32, Ub
 
 async fn session(
     config_dir: &Path,
-    kcid: &str,
+    course: &CourseId,
     sub_id: &str,
     as_json: bool,
 ) -> Result<i32, UbaaError> {
     let client = UbaaClient::open(config_dir)?;
-    let catalog = client
-        .spoc_classroom_catalog(kcid)
-        .await
-        .map(|result| result.data)
-        .map_err(|error| error.error)?;
+    let catalog = load_catalog(&client, course).await?;
     let msa_course_id = catalog.course_id;
     let session = client
         .spoc_classroom_session(&msa_course_id, sub_id)
@@ -442,7 +702,7 @@ async fn session(
         .map(|result| result.data)
         .map_err(|error| error.error)?;
     if as_json {
-        print_json(&session_json(kcid, &msa_course_id, sub_id, &session))?;
+        print_json(&session_json(course, &msa_course_id, sub_id, &session))?;
         return Ok(0);
     }
     println!(
@@ -473,7 +733,7 @@ async fn session(
 
 async fn export(
     config_dir: &Path,
-    kcid: &str,
+    course: &CourseId,
     sub_id: &str,
     out: &Path,
     images: bool,
@@ -481,11 +741,7 @@ async fn export(
     prepare_output_dir(out)?;
     let client = UbaaClient::open(config_dir)?;
 
-    let catalog = client
-        .spoc_classroom_catalog(kcid)
-        .await
-        .map(|result| result.data)
-        .map_err(|error| error.error)?;
+    let catalog = load_catalog(&client, course).await?;
     let period_index = catalog
         .sessions
         .iter()
@@ -513,8 +769,14 @@ async fn export(
             .await
             .map(|result| result.data)
             .map_err(|error| error.error);
-        let transcript_status =
-            transcript_material(out, kcid, sub_id, guid, transcript_result)?;
+        let transcript_status = transcript_material(
+            out,
+            course,
+            &msa_course_id,
+            sub_id,
+            guid,
+            transcript_result,
+        )?;
         materials.insert("transcript".into(), transcript_status);
 
         // 摘要
@@ -523,7 +785,8 @@ async fn export(
             .await
             .map(|result| result.data)
             .map_err(|error| error.error);
-        let summary_status = summary_material(out, kcid, sub_id, guid, summary_result)?;
+        let summary_status =
+            summary_material(out, course, &msa_course_id, sub_id, guid, summary_result)?;
         materials.insert("summary".into(), summary_status);
 
         // PPT 时间轴与图片
@@ -587,7 +850,9 @@ async fn export(
                         }));
                     }
                     let value = json!({
-                        "kcid": kcid,
+                        "course_identifier": course.identity_json(),
+                        "kcid": course.kcid(),
+                        "msa_course_id": msa_course_id,
                         "sub_id": sub_id,
                         "resource_guid": guid,
                         "slides": rows,
@@ -624,11 +889,12 @@ async fn export(
     let manifest = json!({
         "schema_version": 1,
         "exported_at": format_time(now_secs()),
-        "kcid": kcid,
+        "course_identifier": course.identity_json(),
+        "kcid": course.kcid(),
         "msa_course_id": msa_course_id,
         "sub_id": sub_id,
         "period": period_json(period),
-        "session": session_json(kcid, &msa_course_id, sub_id, &session),
+        "session": session_json(course, &msa_course_id, sub_id, &session),
         "resource_guid": guid,
         "materials": materials,
     });
@@ -645,7 +911,8 @@ async fn export(
 
 fn transcript_material(
     out: &Path,
-    kcid: &str,
+    course: &CourseId,
+    msa_course_id: &str,
     sub_id: &str,
     guid: &str,
     result: Result<Transcript, UbaaError>,
@@ -655,7 +922,9 @@ fn transcript_material(
             let count = transcript.segments.len();
             let file = if count > 0 {
                 let value = json!({
-                    "kcid": kcid,
+                    "course_identifier": course.identity_json(),
+                    "kcid": course.kcid(),
+                    "msa_course_id": msa_course_id,
                     "sub_id": sub_id,
                     "resource_guid": guid,
                     "segments": transcript.segments.iter().map(|segment| json!({
@@ -681,7 +950,8 @@ fn transcript_material(
 
 fn summary_material(
     out: &Path,
-    kcid: &str,
+    course: &CourseId,
+    msa_course_id: &str,
     sub_id: &str,
     guid: &str,
     result: Result<ClassSummary, UbaaError>,
@@ -696,7 +966,9 @@ fn summary_material(
                 None
             } else {
                 let value = json!({
-                    "kcid": kcid,
+                    "course_identifier": course.identity_json(),
+                    "kcid": course.kcid(),
+                    "msa_course_id": msa_course_id,
                     "sub_id": sub_id,
                     "resource_guid": guid,
                     "summary": summary.summary,
@@ -770,14 +1042,53 @@ fn print_json(value: &Value) -> Result<(), UbaaError> {
     Ok(())
 }
 
-fn catalog_json(kcid: &str, catalog: &ClassroomCatalog) -> Value {
+fn catalog_json(course: &CourseId, catalog: &ClassroomCatalog) -> Value {
     json!({
-        "kcid": kcid,
+        "course_identifier": course.identity_json(),
+        "kcid": course.kcid(),
         "msa_course_id": catalog.course_id,
         "title": catalog.title,
         "teachers": catalog.teachers,
         "term_name": catalog.term_name,
         "sessions": catalog.sessions.iter().map(period_json).collect::<Vec<_>>(),
+    })
+}
+
+fn day_courses_json(
+    page: &ClassroomDayCoursePage,
+    course_filter: Option<&str>,
+    teacher_filter: Option<&str>,
+) -> Value {
+    let done = u64::from(page.page) * u64::from(page.per_page);
+    json!({
+        "date": page.date,
+        "page": page.page,
+        "per_page": page.per_page,
+        "total": page.total,
+        "has_more": done < page.total,
+        "filters": {
+            "course": course_filter,
+            "teacher": teacher_filter,
+        },
+        "sessions": page.courses.iter().map(day_course_json).collect::<Vec<_>>(),
+    })
+}
+
+fn day_course_json(course: &ClassroomDayCourse) -> Value {
+    json!({
+        "msa_course_id": course.course_id,
+        "sub_id": course.sub_id,
+        "title": course.title,
+        "sub_title": course.sub_title,
+        "course_code": course.course_code,
+        "lecturer": course.lecturer,
+        "room": course.room,
+        "start_secs": course.start_secs,
+        "end_secs": course.end_secs,
+        "start_time": format_time(course.start_secs),
+        "end_time": format_time(course.end_secs),
+        "sub_status": course.sub_status,
+        "resource_guid": course.resource_guid,
     })
 }
 
@@ -797,9 +1108,15 @@ fn period_json(period: &ClassroomPeriod) -> Value {
     })
 }
 
-fn session_json(kcid: &str, msa_course_id: &str, sub_id: &str, session: &ClassroomSession) -> Value {
+fn session_json(
+    course: &CourseId,
+    msa_course_id: &str,
+    sub_id: &str,
+    session: &ClassroomSession,
+) -> Value {
     json!({
-        "kcid": kcid,
+        "course_identifier": course.identity_json(),
+        "kcid": course.kcid(),
         "msa_course_id": msa_course_id,
         "sub_id": sub_id,
         "title": session.title,
@@ -997,9 +1314,11 @@ mod tests {
     #[test]
     fn 逐字稿为空与请求失败分别记录且不写文件() {
         let dir = test_dir("transcript");
+        let course = CourseId::Kcid("kcid".into());
         let empty = transcript_material(
             &dir,
-            "kcid",
+            &course,
+            "157674",
             "sub",
             "guid",
             Ok(Transcript { segments: vec![] }),
@@ -1008,7 +1327,15 @@ mod tests {
         assert_eq!(empty["status"], "empty");
         assert!(!dir.join("transcript.json").exists());
 
-        let failed = transcript_material(&dir, "kcid", "sub", "guid", Err(network_error())).unwrap();
+        let failed = transcript_material(
+            &dir,
+            &CourseId::Kcid("kcid".into()),
+            "157674",
+            "sub",
+            "guid",
+            Err(network_error()),
+        )
+        .unwrap();
         assert_eq!(failed["status"], "failed");
         assert_eq!(failed["error"]["code"], "NetworkError");
         assert_eq!(failed["error"]["message"], "模拟请求失败");
@@ -1020,9 +1347,11 @@ mod tests {
     #[test]
     fn 一种材料失败时另一种仍可写出() {
         let dir = test_dir("partial");
+        let course = CourseId::Kcid("kcid".into());
         let ok = transcript_material(
             &dir,
-            "kcid",
+            &course,
+            "157674",
             "sub",
             "guid",
             Ok(Transcript {
@@ -1034,8 +1363,15 @@ mod tests {
             }),
         )
         .unwrap();
-        let failed =
-            summary_material(&dir, "kcid", "sub", "guid", Err(network_error())).unwrap();
+        let failed = summary_material(
+            &dir,
+            &course,
+            "157674",
+            "sub",
+            "guid",
+            Err(network_error()),
+        )
+        .unwrap();
         assert_eq!(ok["status"], "present");
         assert_eq!(failed["status"], "failed");
         assert!(dir.join("transcript.json").exists());
@@ -1051,7 +1387,8 @@ mod tests {
         let dir = test_dir("summary");
         let empty = summary_material(
             &dir,
-            "kcid",
+            &CourseId::Kcid("kcid".into()),
+            "157674",
             "sub",
             "guid",
             Ok(ClassSummary::default()),
@@ -1072,6 +1409,245 @@ mod tests {
             prepare_output_dir(&dir).unwrap_err().code,
             ErrorCode::InvalidInput
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 标识入口区分_kcid_与_msa_且拒绝混用或缺失() {
+        assert_eq!(
+            resolve_catalog_target(Some(" kcid ".into()), None).unwrap(),
+            CourseId::Kcid("kcid".into())
+        );
+        assert_eq!(
+            resolve_catalog_target(None, Some(" 157674 ".into())).unwrap(),
+            CourseId::Msa("157674".into())
+        );
+        assert!(resolve_catalog_target(Some("kcid".into()), Some("157674".into())).is_err());
+        assert!(resolve_catalog_target(None, None).is_err());
+        assert!(resolve_catalog_target(Some("  ".into()), None).is_err());
+
+        let (course, sub) =
+            resolve_session_target(Some("157674".into()), Some("6081502".into()), None).unwrap();
+        assert_eq!(course, CourseId::Msa("157674".into()));
+        assert_eq!(sub, "6081502");
+        let (legacy_course, legacy_sub) =
+            resolve_session_target(None, Some("kcid".into()), Some("6081502".into())).unwrap();
+        assert_eq!(legacy_course, CourseId::Kcid("kcid".into()));
+        assert_eq!(legacy_sub, "6081502");
+        assert!(resolve_session_target(Some("157674".into()), None, None).is_err());
+        assert!(
+            resolve_session_target(
+                Some("157674".into()),
+                Some("6081502".into()),
+                Some("extra".into())
+            )
+            .is_err()
+        );
+
+        let (course, sub, out) = resolve_export_target(
+            Some("157674".into()),
+            Some("6081502".into()),
+            Some("out".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(course, CourseId::Msa("157674".into()));
+        assert_eq!(sub, "6081502");
+        assert_eq!(out, PathBuf::from("out"));
+        let (course, sub, out) = resolve_export_target(
+            None,
+            Some("kcid".into()),
+            Some("6081502".into()),
+            Some(PathBuf::from("out")),
+        )
+        .unwrap();
+        assert_eq!(course, CourseId::Kcid("kcid".into()));
+        assert_eq!(sub, "6081502");
+        assert_eq!(out, PathBuf::from("out"));
+        assert!(resolve_export_target(
+            Some("157674".into()),
+            Some("6081502".into()),
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn 命令行支持原_kcid_调用与_msa_标识及分页参数() {
+        let legacy = Cli::try_parse_from(["buaa-spoc", "export", "kcid", "6081502", "out"]).unwrap();
+        match legacy.command {
+            Command::Export {
+                kcid,
+                sub_id,
+                out,
+                msa_course_id,
+                images,
+            } => {
+                assert!(!images);
+                let (course, sub, out) =
+                    resolve_export_target(msa_course_id, kcid, sub_id, out).unwrap();
+                assert_eq!(course, CourseId::Kcid("kcid".into()));
+                assert_eq!(sub, "6081502");
+                assert_eq!(out, PathBuf::from("out"));
+            }
+            _ => panic!("应解析为 export"),
+        }
+        let msa = Cli::try_parse_from([
+            "buaa-spoc",
+            "export",
+            "--msa-course-id",
+            "157674",
+            "6081502",
+            "out",
+            "--images",
+        ])
+        .unwrap();
+        match msa.command {
+            Command::Export {
+                kcid,
+                sub_id,
+                out,
+                msa_course_id,
+                images,
+            } => {
+                assert!(images);
+                let (course, sub, out) =
+                    resolve_export_target(msa_course_id, kcid, sub_id, out).unwrap();
+                assert_eq!(course, CourseId::Msa("157674".into()));
+                assert_eq!(sub, "6081502");
+                assert_eq!(out, PathBuf::from("out"));
+            }
+            _ => panic!("应解析为 export"),
+        }
+        let discover = Cli::try_parse_from([
+            "buaa-spoc",
+            "discover",
+            "--date",
+            "2026-12-15",
+            "--course",
+            "线性代数",
+            "--teacher",
+            "王永革",
+            "--page",
+            "2",
+            "--per-page",
+            "50",
+            "--json",
+        ])
+        .unwrap();
+        match discover.command {
+            Command::Discover {
+                date,
+                course,
+                teacher,
+                page,
+                per_page,
+                json,
+            } => {
+                assert_eq!(date.as_deref(), Some("2026-12-15"));
+                assert_eq!(course.as_deref(), Some("线性代数"));
+                assert_eq!(teacher.as_deref(), Some("王永革"));
+                assert_eq!(page, 2);
+                assert_eq!(per_page, 50);
+                assert!(json);
+            }
+            _ => panic!("应解析为 discover"),
+        }
+    }
+
+    #[test]
+    fn 按日发现输出分页与空结果字段且校验日期与分页() {
+        let page = ClassroomDayCoursePage {
+            date: "2026-12-15".into(),
+            page: 1,
+            per_page: 20,
+            total: 21,
+            courses: vec![ClassroomDayCourse {
+                course_id: "160098".into(),
+                sub_id: "6100038".into(),
+                title: "夹具课程".into(),
+                sub_title: "第15周星期2第1,2节".into(),
+                course_code: Some("B000000001".into()),
+                lecturer: "夹具教师".into(),
+                room: "夹具教室".into(),
+                start_secs: 1_797_292_800,
+                end_secs: 1_797_298_500,
+                sub_status: "6".into(),
+                resource_guid: Some("42db3521b82a40f2aa18c3e6262093b4".into()),
+            }],
+        };
+        let value = day_courses_json(&page, Some("夹具"), None);
+        assert_eq!(value["date"], "2026-12-15");
+        assert_eq!(value["page"], 1);
+        assert_eq!(value["per_page"], 20);
+        assert_eq!(value["total"], 21);
+        assert_eq!(value["has_more"], true);
+        assert_eq!(value["filters"]["course"], "夹具");
+        assert_eq!(value["filters"]["teacher"], Value::Null);
+        assert_eq!(value["sessions"][0]["msa_course_id"], "160098");
+        assert_eq!(value["sessions"][0]["sub_id"], "6100038");
+        assert_eq!(value["sessions"][0]["sub_status"], "6");
+
+        let empty = ClassroomDayCoursePage {
+            date: "2026-12-15".into(),
+            page: 2,
+            per_page: 20,
+            total: 21,
+            courses: vec![],
+        };
+        let value = day_courses_json(&empty, None, None);
+        assert_eq!(value["has_more"], false);
+        assert_eq!(value["sessions"], json!([]));
+
+        assert_eq!(resolve_date(Some("2026-12-15".into())).unwrap(), "2026-12-15");
+        assert!(resolve_date(Some("2026-02-30".into())).is_err());
+        assert!(resolve_date(Some("2026/12/15".into())).is_err());
+        assert!(resolve_date(Some(" ".into())).is_err());
+        assert_eq!(resolve_date(None).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn msa_路径清单不伪造_kcid_而_kcid_路径保留原值() {
+        let catalog = ClassroomCatalog {
+            course_id: "157674".into(),
+            title: "夹具课程".into(),
+            teachers: vec!["夹具教师".into()],
+            term_name: "学期".into(),
+            sessions: vec![],
+        };
+        let msa = catalog_json(&CourseId::Msa("157674".into()), &catalog);
+        assert_eq!(msa["kcid"], Value::Null);
+        assert_eq!(msa["msa_course_id"], "157674");
+        assert_eq!(msa["course_identifier"]["kind"], "msa_course_id");
+        assert_eq!(msa["course_identifier"]["value"], "157674");
+        let spoc = catalog_json(&CourseId::Kcid("kcid".into()), &catalog);
+        assert_eq!(spoc["kcid"], "kcid");
+        assert_eq!(spoc["msa_course_id"], "157674");
+        assert_eq!(spoc["course_identifier"]["kind"], "kcid");
+
+        let dir = test_dir("msa-transcript");
+        let status = transcript_material(
+            &dir,
+            &CourseId::Msa("157674".into()),
+            "157674",
+            "sub",
+            "guid",
+            Ok(Transcript {
+                segments: vec![TranscriptSegment {
+                    begin_ms: 1,
+                    end_ms: 2,
+                    text: "测试".into(),
+                }],
+            }),
+        )
+        .unwrap();
+        assert_eq!(status["status"], "present");
+        let body: Value =
+            serde_json::from_slice(&fs::read(dir.join("transcript.json")).unwrap()).unwrap();
+        assert_eq!(body["kcid"], Value::Null);
+        assert_eq!(body["msa_course_id"], "157674");
+        assert_eq!(body["course_identifier"]["kind"], "msa_course_id");
         let _ = fs::remove_dir_all(&dir);
     }
 }
