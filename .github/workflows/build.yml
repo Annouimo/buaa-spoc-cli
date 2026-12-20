@@ -20,7 +20,7 @@ jobs:
           - os: ubuntu-22.04
             platform: linux-x86_64
             binary: target/release/buaa-spoc
-          - os: macos-14
+          - os: macos-15
             platform: macos-arm64
             binary: target/release/buaa-spoc
           - os: windows-2022
