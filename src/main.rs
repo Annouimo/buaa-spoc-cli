@@ -12,9 +12,10 @@ use chrono::{FixedOffset, TimeZone as _};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use ubaa_core::facade::{
-    ClassroomCatalog, ClassroomPeriod, ClassroomSession, ClassroomStatus, ConnectionMode,
-    DualLoginInput, ErrorCode, ErrorKind, InteractiveLoginOutcome, InteractiveRouteState,
-    LoginReadiness, PlaybackKind, SecretValue, UbaaClient, UbaaError,
+    ClassSummary, ClassroomCatalog, ClassroomPeriod, ClassroomSession, ClassroomStatus,
+    ConnectionMode, DualLoginInput, ErrorCode, ErrorKind, InteractiveLoginOutcome,
+    InteractiveRouteState, LoginReadiness, PlaybackKind, SecretValue, Transcript, UbaaClient,
+    UbaaError,
 };
 
 #[derive(Debug, Parser)]
@@ -364,81 +365,22 @@ async fn export(
     let mut materials = serde_json::Map::new();
     if let Some(guid) = guid.as_deref() {
         // 逐字稿
-        let transcript_status = match client.spoc_classroom_transcript(sub_id, guid).await {
-            Ok(result) => {
-                let transcript = result.data;
-                let count = transcript.segments.len();
-                let file = if count > 0 {
-                    let value = json!({
-                        "kcid": kcid,
-                        "sub_id": sub_id,
-                        "resource_guid": guid,
-                        "segments": transcript.segments.iter().map(|segment| json!({
-                            "begin_ms": segment.begin_ms,
-                            "end_ms": segment.end_ms,
-                            "text": segment.text,
-                        })).collect::<Vec<_>>(),
-                    });
-                    write_json_file(out, "transcript.json", &value)?;
-                    Some("transcript.json")
-                } else {
-                    None
-                };
-                json!({
-                    "status": if count > 0 { "present" } else { "empty" },
-                    "count": count,
-                    "file": file,
-                })
-            }
-            Err(error) => json!({
-                "status": "failed",
-                "error": error_json(&error.error),
-            }),
-        };
+        let transcript_result = client
+            .spoc_classroom_transcript(sub_id, guid)
+            .await
+            .map(|result| result.data)
+            .map_err(|error| error.error);
+        let transcript_status =
+            transcript_material(out, kcid, sub_id, guid, transcript_result)?;
         materials.insert("transcript".into(), transcript_status);
 
         // 摘要
-        let summary_status = match client.spoc_classroom_summary(sub_id, guid).await {
-            Ok(result) => {
-                let summary = result.data;
-                let empty = summary.summary.is_none()
-                    && summary.keywords.is_empty()
-                    && summary.qa.is_empty()
-                    && summary.chapters.is_empty();
-                let file = if empty {
-                    None
-                } else {
-                    let value = json!({
-                        "kcid": kcid,
-                        "sub_id": sub_id,
-                        "resource_guid": guid,
-                        "summary": summary.summary,
-                        "keywords": summary.keywords,
-                        "qa": summary.qa.iter().map(|qa| json!({
-                            "question": qa.question,
-                            "answer": qa.answer,
-                            "start_ms": qa.start_ms,
-                        })).collect::<Vec<_>>(),
-                        "chapters": summary.chapters.iter().map(|chapter| json!({
-                            "start_ms": chapter.start_ms,
-                            "end_ms": chapter.end_ms,
-                            "headline": chapter.headline,
-                            "summary": chapter.summary,
-                        })).collect::<Vec<_>>(),
-                    });
-                    write_json_file(out, "summary.json", &value)?;
-                    Some("summary.json")
-                };
-                json!({
-                    "status": if empty { "empty" } else { "present" },
-                    "file": file,
-                })
-            }
-            Err(error) => json!({
-                "status": "failed",
-                "error": error_json(&error.error),
-            }),
-        };
+        let summary_result = client
+            .spoc_classroom_summary(sub_id, guid)
+            .await
+            .map(|result| result.data)
+            .map_err(|error| error.error);
+        let summary_status = summary_material(out, kcid, sub_id, guid, summary_result)?;
         materials.insert("summary".into(), summary_status);
 
         // PPT 时间轴与图片
@@ -521,10 +463,7 @@ async fn export(
                     })
                 }
             }
-            Err(error) => json!({
-                "status": "failed",
-                "error": error_json(&error.error),
-            }),
+            Err(error) => failed_material(&error.error),
         };
         materials.insert("slides".into(), slides_status);
     } else {
@@ -559,6 +498,95 @@ async fn export(
         );
     }
     Ok(0)
+}
+
+fn transcript_material(
+    out: &Path,
+    kcid: &str,
+    sub_id: &str,
+    guid: &str,
+    result: Result<Transcript, UbaaError>,
+) -> Result<Value, UbaaError> {
+    match result {
+        Ok(transcript) => {
+            let count = transcript.segments.len();
+            let file = if count > 0 {
+                let value = json!({
+                    "kcid": kcid,
+                    "sub_id": sub_id,
+                    "resource_guid": guid,
+                    "segments": transcript.segments.iter().map(|segment| json!({
+                        "begin_ms": segment.begin_ms,
+                        "end_ms": segment.end_ms,
+                        "text": segment.text,
+                    })).collect::<Vec<_>>(),
+                });
+                write_json_file(out, "transcript.json", &value)?;
+                Some("transcript.json")
+            } else {
+                None
+            };
+            Ok(json!({
+                "status": if count > 0 { "present" } else { "empty" },
+                "count": count,
+                "file": file,
+            }))
+        }
+        Err(error) => Ok(failed_material(&error)),
+    }
+}
+
+fn summary_material(
+    out: &Path,
+    kcid: &str,
+    sub_id: &str,
+    guid: &str,
+    result: Result<ClassSummary, UbaaError>,
+) -> Result<Value, UbaaError> {
+    match result {
+        Ok(summary) => {
+            let empty = summary.summary.is_none()
+                && summary.keywords.is_empty()
+                && summary.qa.is_empty()
+                && summary.chapters.is_empty();
+            let file = if empty {
+                None
+            } else {
+                let value = json!({
+                    "kcid": kcid,
+                    "sub_id": sub_id,
+                    "resource_guid": guid,
+                    "summary": summary.summary,
+                    "keywords": summary.keywords,
+                    "qa": summary.qa.iter().map(|qa| json!({
+                        "question": qa.question,
+                        "answer": qa.answer,
+                        "start_ms": qa.start_ms,
+                    })).collect::<Vec<_>>(),
+                    "chapters": summary.chapters.iter().map(|chapter| json!({
+                        "start_ms": chapter.start_ms,
+                        "end_ms": chapter.end_ms,
+                        "headline": chapter.headline,
+                        "summary": chapter.summary,
+                    })).collect::<Vec<_>>(),
+                });
+                write_json_file(out, "summary.json", &value)?;
+                Some("summary.json")
+            };
+            Ok(json!({
+                "status": if empty { "empty" } else { "present" },
+                "file": file,
+            }))
+        }
+        Err(error) => Ok(failed_material(&error)),
+    }
+}
+
+fn failed_material(error: &UbaaError) -> Value {
+    json!({
+        "status": "failed",
+        "error": error_json(error),
+    })
 }
 
 fn prepare_output_dir(out: &Path) -> Result<(), UbaaError> {
@@ -788,4 +816,112 @@ fn internal_error(message: &str) -> UbaaError {
 
 fn io_error(error: io::Error) -> UbaaError {
     internal_error(&format!("读取终端输入失败：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use ubaa_core::facade::{TranscriptSegment, Transcript};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join(format!("{name}-{}-{}", std::process::id(), NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建测试目录");
+        dir
+    }
+
+    fn network_error() -> UbaaError {
+        UbaaError::new(
+            ErrorCode::NetworkError,
+            ErrorKind::Network,
+            true,
+            "模拟请求失败",
+        )
+    }
+
+    #[test]
+    fn 逐字稿为空与请求失败分别记录且不写文件() {
+        let dir = test_dir("transcript");
+        let empty = transcript_material(
+            &dir,
+            "kcid",
+            "sub",
+            "guid",
+            Ok(Transcript { segments: vec![] }),
+        )
+        .unwrap();
+        assert_eq!(empty["status"], "empty");
+        assert!(!dir.join("transcript.json").exists());
+
+        let failed = transcript_material(&dir, "kcid", "sub", "guid", Err(network_error())).unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"]["code"], "NetworkError");
+        assert_eq!(failed["error"]["message"], "模拟请求失败");
+        assert!(failed["error"]["retryable"].as_bool().unwrap());
+        assert!(!dir.join("transcript.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 一种材料失败时另一种仍可写出() {
+        let dir = test_dir("partial");
+        let ok = transcript_material(
+            &dir,
+            "kcid",
+            "sub",
+            "guid",
+            Ok(Transcript {
+                segments: vec![TranscriptSegment {
+                    begin_ms: 1000,
+                    end_ms: 2000,
+                    text: "测试转写".into(),
+                }],
+            }),
+        )
+        .unwrap();
+        let failed =
+            summary_material(&dir, "kcid", "sub", "guid", Err(network_error())).unwrap();
+        assert_eq!(ok["status"], "present");
+        assert_eq!(failed["status"], "failed");
+        assert!(dir.join("transcript.json").exists());
+        assert!(!dir.join("summary.json").exists());
+        let body: Value =
+            serde_json::from_slice(&fs::read(dir.join("transcript.json")).unwrap()).unwrap();
+        assert_eq!(body["segments"][0]["text"], "测试转写");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 摘要为空不写文件且与失败区分() {
+        let dir = test_dir("summary");
+        let empty = summary_material(
+            &dir,
+            "kcid",
+            "sub",
+            "guid",
+            Ok(ClassSummary::default()),
+        )
+        .unwrap();
+        assert_eq!(empty["status"], "empty");
+        assert!(!dir.join("summary.json").exists());
+        assert_eq!(failed_material(&network_error())["status"], "failed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 输出目录必须为空且不能是符号链接或文件() {
+        let dir = test_dir("out");
+        prepare_output_dir(&dir).unwrap();
+        fs::write(dir.join("existing"), b"x").unwrap();
+        assert_eq!(
+            prepare_output_dir(&dir).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

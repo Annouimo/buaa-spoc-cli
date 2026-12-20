@@ -52,4 +52,5 @@ buaa-spoc export <kcid> <sub_id> <out> [--images] [--config-dir 目录]
 
 ```sh
 cargo build
+cargo test
 ```
