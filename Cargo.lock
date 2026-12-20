@@ -301,6 +301,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ubaa-core",
+ "uuid",
 ]
 
 [[package]]
@@ -3470,7 +3471,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ubaa-core"
 version = "2.3.0"
-source = "git+https://github.com/BUAASubnet/UBAA?tag=v2.3.0#28b106408b6b42c6e22d0de64d0cc502e0539faf"
+source = "git+https://github.com/Annouimo/UBAA?rev=7d6f6827b9ae630afcdb18c9c36be8bb3cde7a49#7d6f6827b9ae630afcdb18c9c36be8bb3cde7a49"
 dependencies = [
  "aes",
  "aes-gcm",

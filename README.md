@@ -1,56 +1,46 @@
-# buaa-spoc-cli
+# 北航 SPOC 课堂资料工具
 
-按需获取用户有权访问的北航 SPOC 课堂原材料。当前实现复用 [UBAA v2.3.0](https://github.com/BUAASubnet/UBAA/tree/v2.3.0) 的 `ubaa-core` 完成登录、会话恢复与课堂读取。
+让你自己的个人 Agent 按需获取你有权访问的北航 SPOC 课堂原材料：学校已有的逐字稿、PPT 图片及时间轴，以及学校提供的摘要。工具不代替你学习或总结，只把原文和来源带回你自己的电脑，方便 Agent 检查复述、对照老师讲到的公式和幻灯片。
 
-## 标识
+## 你可以直接对 Agent 说
 
-- **SPOC 课程标识（kcid）**：`buaa-spoc courses` 返回的 `course_id`，形如 `2026-2027-1-B090011037-071551`。`catalog` / `session` / `export` 命令接收这种标识。
-- **MSA 课堂课程标识**：`catalog` 内部映射得到的数字 `msa_course_id`，例如 `157674`。Core 的节次播放源与 PPT 接口需要它，CLI 已自动处理并写入导出清单。
-- **节次标识（sub_id）**：某次课的标识，例如 `6081502`。
-- **资源标识（resource_guid）**：教师播放源上的 GUID，逐字稿、摘要、PPT 时间轴按它查询；已写入导出清单。
+把仓库链接发给有本机执行能力的个人 Agent，例如：
 
-## 命令
+> 请用 https://github.com/Annouimo/buaa-spoc-cli 帮我导出《线性代数》第 15 周那节课的逐字稿和课件。我复述了矩阵列向量那段，请找出老师原话和当时对应的幻灯片，标出原文和时间。
 
-```sh
-buaa-spoc login [--username 学号] [--config-dir 目录]
-buaa-spoc status [--config-dir 目录]
-buaa-spoc courses [--json] [--config-dir 目录]
-buaa-spoc catalog <kcid> [--json] [--config-dir 目录]
-buaa-spoc session <kcid> <sub_id> [--json] [--config-dir 目录]
-buaa-spoc export <kcid> <sub_id> <out> [--images] [--config-dir 目录]
-```
+也可以让 Agent 按日期查找当前账号可见的课堂：
 
-- `login` 在终端隐藏输入密码，调用 Core 的静默登录流程（Core 自动识别图片验证码），成功后把会话 Cookie 持久化到 `<config-dir>/session.json`。密码不落盘。
-- `status` 用已保存会话调用 `auth_status` 检查有效性；无会话或全部失效返回退出码 3。
-- `export` 将逐字稿、摘要、PPT 时间轴分别写出；`--images` 同时把 PPT 原图下载到 `<out>/slides/`，并调用 Core 的本地分析标记签到页、黑屏与连续重复页。
-- 默认资料目录为 `$XDG_CONFIG_HOME/buaa-spoc`，未设置时用 `~/.config/buaa-spoc`。使用 `--config-dir` 与官方 UBAA 数据目录保持独立。
-- `session.json` 含登录 Cookie，属于敏感材料，不要提交或分享。项目内 `.ubaa_local/` 已忽略。
+> 请帮我查看 2026-12-15 王永革老师那天有哪些课堂，选最近的一节回放，导出逐字稿和 PPT 图片。
 
-## 导出目录
+如果你已经下载了压缩包，也可以直接把文件交给 Agent：
 
-```text
-<out>/
-  manifest.json    课次、教师资源标识、各材料状态与来源
-  transcript.json  逐字稿分段（begin_ms / end_ms / text）
-  summary.json     摘要、关键词、问答、章节（有数据时）
-  slides.json      PPT 时间轴（offset_ms、图片相对路径与本地分析标记）
-  slides/0000.jpg  PPT 原图（使用 --images 时）
-```
+> 我把 `buaa-spoc-linux-x86_64.tar.gz` 下载到 `~/Downloads/` 了，请帮我安装，然后导出《线性代数》第 15 周那节课的逐字稿、摘要和 PPT 图片。
 
-`manifest.json` 的每种材料状态：
+Agent 会按仓库里的 `SKILL.md` 选择对应平台的预编译包或解压你提供的包，检查登录状态，并在需要你认证时停下来请你操作。
 
-- `present`：读取成功且有数据；
-- `empty`：请求成功但学校未提供该类数据（no data）；
-- `failed`：请求失败，附带稳定 `code`、`message`、`retryable`；
-- `skipped`：没有教师资源标识，未尝试读取。
+## 两种交付起点
 
-临时签名地址不写入导出文件。
+1. **只给仓库链接**：Agent 按你的系统选择预编译压缩包并校验 SHA-256。当前提供 Linux x86_64、macOS arm64、Windows x86_64 三种包；正式发布前可用构建产物演练，正式下载步骤以实际发布为准。
+2. **直接给压缩包**：压缩包里已包含程序、本说明、`SKILL.md` 和 `LICENSE`，解压即可使用，不需要再访问仓库，也不需要安装 Rust。
 
-## 构建
+## 运行前提
 
-需要 Rust 1.100 或更新版本：
+- Agent 能在你的电脑上执行命令；登录时浏览器与程序在同一台机器。
+- 电脑能联网访问北航 SPOC 与统一认证服务。
+- 支持的系统：Linux x86_64、macOS arm64（Apple Silicon）、Windows x86_64。其他平台暂未提供预编译包。
+- 不需要提前安装 Rust 或其他开发工具。
 
-```sh
-cargo build
-cargo test
-```
+## 需要你亲自做的事
+
+登录时程序会临时启动一个只监听本机回环地址的登录页并打开浏览器。请亲自在网页中填写学号和密码；**不要把密码或 Cookie 发到对话里，也不要把它们提供给 Agent**。如果浏览器无法打开，程序会给出本机链接；无法使用浏览器时，Agent 会引导你改用终端隐藏输入。
+
+登录成功后，本机会保存 `session.json`，里面含有登录 Cookie。它不是密码，但仍然是敏感数据，请不要分享或提交。使用完毕后可让 Agent 运行退出命令清除所选配置目录的本地会话；这只影响该目录，不会退出其他配置目录或官方 UBAA 的会话。
+
+导出的课程材料保存在你的电脑上，可能包含课堂内容，请自行决定如何保存和分享，不要提交到公开仓库。
+
+## 它能做什么与不能做什么
+
+- 能：复用你的登录会话；查看你有权访问的 SPOC 个人课程；按日期发现当前账号可见的课堂课次，可按课程名或教师筛选并查看往期日期；按需导出一节课的逐字稿、学校提供的摘要、PPT 时间轴和图片。
+- 不能：代替你输入密码或 Cookie；绕过权限访问未开通或未选的课程；生成板书、OCR、转写、AI 总结或改写；批量导出整门课、提供全局资源搜索、保证列出全校或整学期所有课堂，或下载完整录像。
+
+按日课堂列表返回的是学校课堂平台当天向当前账号公开的可见课次，不承诺覆盖全校或完整学期，也不使用课程 ID 枚举。程序参数和更详细的 Agent 操作约定见随包提供的 `SKILL.md` 与 `buaa-spoc --help`。本项目以 MIT 许可证发布，见 `LICENSE`。
